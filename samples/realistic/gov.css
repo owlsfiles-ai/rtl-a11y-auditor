@@ -1,0 +1,5 @@
+@import "gov-extra.css";
+body{font-family:'Cairo',sans-serif}
+.container{margin-left:auto;padding-right:1rem;text-align:left}
+[dir="ltr"] .badge{margin-left:.5rem}
+input:focus{outline:none}
