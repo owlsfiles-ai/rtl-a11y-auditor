@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""اختبارات آلية — unittest من المكتبة القياسية فقط.
+تشغيل: python3 -m unittest discover -s tests -v
+كل قاعدة R1..R10 تُثبت ناجحة في عينة وفاشلة في أخرى، مع حالات واقعية
+البنية (بوابة خدمة ومتجر بملفات CSS خارجية محلية) وحالات إنذار كاذب."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from auditor import audit  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+SAMPLES = ROOT / "samples"
+
+
+def audit_file(path):
+    return audit(path.read_text(encoding="utf-8"), base_dir=path.parent)
+
+
+def rules(name):
+    return {f["rule"] for f in audit_file(SAMPLES / name)["findings"]}
+
+
+AR = "هذا نص عربي طويل بما يكفي لغلبة العربية على الصفحة كلها هنا تماما"
+
+
+def page(body, attrs='lang="ar" dir="rtl"',
+         css="body{font-family:'Noto Naskh Arabic',sans-serif}",
+         head_extra="", title="صفحة عربية للاختبار"):
+    return (f"<html {attrs}><head><title>{title}</title>{head_extra}"
+            f"<style>{css}</style></head><body><main>{body}</main></body></html>")
+
+
+def found(html, base_dir=None):
+    return {f["rule"] for f in audit(html, base_dir=base_dir)["findings"]}
+
+
+def severities(html, rule):
+    return {f["severity"] for f in audit(html)["findings"] if f["rule"] == rule}
+
+
+class TestSamples(unittest.TestCase):
+    def test_good_passes_all(self):
+        self.assertEqual(rules("good.html"), set())
+
+    def test_bad_fails_all_ten(self):
+        self.assertEqual(rules("bad.html"),
+                         {f"R{i}" for i in range(1, 11)})
+
+    def test_partial_only_css_and_font(self):
+        self.assertEqual(rules("partial.html"), {"R5", "R6"})
+
+    def test_english_page_not_flagged(self):
+        self.assertEqual(rules("english.html"), set())
+
+    def test_realistic_gov_external_css_and_forms(self):
+        result = audit_file(SAMPLES / "realistic" / "gov.html")
+        got = {f["rule"] for f in result["findings"]}
+        self.assertEqual(got, {"R4", "R5", "R7", "R8", "R9", "R10"})
+        # CSS المحلي و@import فُحصا، والخارجي الشبكي صُرّح به غير مفحوص
+        self.assertEqual(result["stats"]["css_scanned"],
+                         ["gov.css", "gov-extra.css"])
+        self.assertEqual(len(result["stats"]["css_unscanned"]), 1)
+        # WhatsApp المجردة وسط الجملة لا تُعلَّم (إنذار كاذب في الإصدار الأول)
+        self.assertNotIn("R3", got)
+
+    def test_realistic_shop_passes(self):
+        self.assertEqual(rules("realistic/shop.html"), set())
+
+
+class TestOriginalRules(unittest.TestCase):
+    def test_r1_missing_lang(self):
+        self.assertIn("R1", found(page(f"<p>{AR}</p>", attrs='dir="rtl"')))
+
+    def test_r1_wrong_lang(self):
+        self.assertIn("R1", found(page(f"<p>{AR}</p>", attrs='lang="fr" dir="rtl"')))
+
+    def test_r1_persian_script_lang_not_flagged(self):
+        fa = "این یک متن فارسی طولانی برای آزمایش صفحه وب فارسی است امروز"
+        self.assertNotIn("R1", found(page(f"<p>{fa}</p>", attrs='lang="fa" dir="rtl"')))
+
+    def test_r2_missing_dir(self):
+        self.assertIn("R2", found(page(f"<p>{AR}</p>", attrs='lang="ar"')))
+
+    def test_r3_parenthesized_latin_not_flagged(self):
+        # Real-page evidence 2026-12-25: paired parens mirror correctly
+        # under bidi ("(Google AdMob)" on the live privacy page) — flagging
+        # it was a false alarm. Unpaired/internal punctuation still flags.
+        html = page(f"<p>{AR} عبر منصة (Digital Services Portal) الرسمية</p>")
+        self.assertNotIn("R3", found(html))
+        html = page(f"<p>{AR} عبر منصة Digital-Portal/2 الرسمية اليوم</p>")
+        self.assertIn("R3", found(html))
+
+    def test_r3_plain_brand_not_flagged(self):
+        html = page(f"<p>{AR} عبر WhatsApp الرسمية للتواصل اليومي</p>")
+        self.assertNotIn("R3", found(html))
+
+    def test_r3_isolated_passes(self):
+        html = page(f"<p>{AR} عبر (<bdi>Digital Services Portal</bdi>) الرسمية</p>")
+        self.assertNotIn("R3", found(html))
+
+    def test_r4_phone_unisolated(self):
+        self.assertIn("R4", found(page(f"<p>{AR} اتصل +212 6 12 34 56 78 الآن</p>")))
+
+    def test_r4_email_unisolated_not_double_counted(self):
+        got = found(page(f"<p>{AR} راسلنا على contact@example.ma اليوم</p>"))
+        self.assertIn("R4", got)
+        self.assertNotIn("R3", got)
+
+    def test_r4_phone_isolated_passes(self):
+        html = page(f"<p>{AR} اتصل <bdi>+212 6 12 34 56 78</bdi> الآن</p>")
+        self.assertNotIn("R4", found(html))
+
+    def test_r4_short_number_not_flagged(self):
+        self.assertNotIn("R4", found(page(f"<p>{AR} في سنة 2026 ميلادية</p>")))
+
+    def test_r5_physical_css(self):
+        html = page(f"<p>{AR}</p>", css="body{font-family:'Cairo',sans-serif;margin-left:1rem}")
+        self.assertIn("R5", found(html))
+
+    def test_r5_logical_css_passes(self):
+        html = page(f"<p>{AR}</p>", css="body{font-family:'Cairo',sans-serif;margin-inline-start:1rem}")
+        self.assertNotIn("R5", found(html))
+
+    def test_r5_dir_scoped_physical_is_intentional(self):
+        html = page(f"<p>{AR}</p>",
+                    css="body{font-family:'Cairo'}[dir='ltr'] .x{margin-left:1rem}")
+        self.assertNotIn("R5", found(html))
+
+    def test_r5_inline_style(self):
+        html = page(f"<p style='padding-left:1rem'>{AR}</p>")
+        self.assertIn("R5", found(html))
+
+    def test_r6_no_arabic_font(self):
+        html = page(f"<p>{AR}</p>", css="body{font-family:Georgia,serif}")
+        self.assertEqual(severities(html, "R6"), {"متوسط"})
+
+    def test_r6_system_font_is_notice_not_medium(self):
+        html = page(f"<p>{AR}</p>", css="body{font-family:Arial,Helvetica,sans-serif}")
+        self.assertEqual(severities(html, "R6"), {"تنبيه"})
+
+    def test_r6_no_font_family(self):
+        self.assertIn("R6", found(page(f"<p>{AR}</p>", css="body{color:#111}")))
+
+    def test_r6_font_shorthand(self):
+        html = page(f"<p>{AR}</p>", css="body{font:16px/1.6 Cairo,sans-serif}")
+        self.assertNotIn("R6", found(html))
+
+
+class TestExternalCss(unittest.TestCase):
+    def test_local_stylesheet_scanned(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "site.css").write_text(
+                "body{font-family:Georgia;margin-left:2rem}", encoding="utf-8")
+            html = page(f"<h1>{AR}</h1>", css="",
+                        head_extra='<link rel="stylesheet" href="site.css">')
+            result = audit(html, base_dir=d)
+            got = {f["rule"] for f in result["findings"]}
+            self.assertIn("R5", got)
+            self.assertIn("R6", got)
+            self.assertEqual(result["stats"]["css_scanned"], ["site.css"])
+
+    def test_remote_stylesheet_declared_unscanned_never_fetched(self):
+        html = page(f"<h1>{AR}</h1>", css="",
+                    head_extra='<link rel="stylesheet" href="https://example.invalid/x.css">')
+        result = audit(html, base_dir="/tmp")
+        self.assertEqual(result["stats"]["css_scanned"], [])
+        self.assertEqual(len(result["stats"]["css_unscanned"]), 1)
+
+    def test_missing_local_stylesheet_declared(self):
+        with tempfile.TemporaryDirectory() as d:
+            html = page(f"<h1>{AR}</h1>",
+                        head_extra='<link rel="stylesheet" href="nope.css">')
+            result = audit(html, base_dir=d)
+            self.assertEqual(len(result["stats"]["css_unscanned"]), 1)
+
+
+class TestForms(unittest.TestCase):
+    def test_unlabeled_placeholder_only_is_critical(self):
+        html = page(f"<h1>{AR}</h1><input type='tel' placeholder='الهاتف'>")
+        self.assertIn("حرج", severities(html, "R7"))
+
+    def test_labelled_wrapped_and_for_pass(self):
+        html = page(f"<h1>{AR}</h1><label>الهاتف <input type='tel' dir='ltr' "
+                    f"autocomplete='tel'></label>"
+                    f"<label for='e'>البريد</label>"
+                    f"<input id='e' type='email' dir='ltr' autocomplete='email'>")
+        self.assertNotIn("R7", found(html))
+
+    def test_email_inheriting_rtl_flagged(self):
+        html = page(f"<h1>{AR}</h1><label for='e'>البريد</label>"
+                    f"<input id='e' type='email' autocomplete='email'>")
+        self.assertIn("R7", found(html))
+
+    def test_hidden_and_submit_ignored(self):
+        html = page(f"<h1>{AR}</h1><input type='hidden' name='x'>"
+                    f"<input type='submit' value='إرسال'>")
+        self.assertNotIn("R7", found(html))
+
+
+class TestNames(unittest.TestCase):
+    def test_img_without_alt(self):
+        self.assertIn("R8", found(page(f"<h1>{AR}</h1><img src='x.png'>")))
+
+    def test_decorative_empty_alt_passes(self):
+        self.assertNotIn("R8", found(page(f"<h1>{AR}</h1><img src='x.png' alt=''>")))
+
+    def test_icon_only_button_is_critical(self):
+        html = page(f"<h1>{AR}</h1><button><svg></svg></button>")
+        self.assertIn("حرج", severities(html, "R8"))
+
+    def test_arabic_aria_label_passes_latin_flagged(self):
+        ok = page(f"<h1>{AR}</h1><button aria-label='إغلاق'><svg></svg></button>")
+        self.assertNotIn("R8", found(ok))
+        bad = page(f"<h1>{AR}</h1><button aria-label='Close'><svg></svg></button>")
+        self.assertIn("R8", found(bad))
+
+    def test_vague_link(self):
+        self.assertIn("R8", found(page(f"<h1>{AR}</h1><a href='/x'>اضغط هنا</a>")))
+
+    def test_descriptive_link_passes(self):
+        self.assertNotIn("R8", found(
+            page(f"<h1>{AR}</h1><a href='/x'>شروط التسجيل كاملة</a>")))
+
+    def test_broken_aria_reference(self):
+        html = page(f"<h1>{AR}</h1><button aria-labelledby='missing'>زر</button>")
+        self.assertIn("R8", found(html))
+
+
+class TestStructureAndZoom(unittest.TestCase):
+    def test_heading_skip(self):
+        self.assertIn("R9", found(page(f"<h1>{AR}</h1><h3>قسم</h3>")))
+
+    def test_missing_title(self):
+        self.assertIn("R9", found(page(f"<h1>{AR}</h1>", title="")))
+
+    def test_positive_tabindex(self):
+        self.assertIn("R9", found(page(f"<h1>{AR}</h1><div tabindex='2'>x</div>")))
+
+    def test_table_without_th(self):
+        html = page(f"<h1>{AR}</h1><table><tr><td>أ</td></tr><tr><td>ب</td></tr></table>")
+        self.assertIn("R9", found(html))
+
+    def test_table_with_th_passes(self):
+        html = page(f"<h1>{AR}</h1><table><tr><th scope='col'>أ</th></tr>"
+                    f"<tr><td>ب</td></tr></table>")
+        self.assertNotIn("R9", found(html))
+
+    def test_zoom_blocked_is_critical(self):
+        html = page(f"<h1>{AR}</h1>", head_extra=
+                    '<meta name="viewport" content="width=device-width, user-scalable=no">')
+        self.assertIn("حرج", severities(html, "R10"))
+
+    def test_outline_none_without_focus_alternative(self):
+        html = page(f"<h1>{AR}</h1>", css="body{font-family:Cairo}*:focus{outline:none}")
+        self.assertIn("R10", found(html))
+
+    def test_outline_none_with_focus_alternative_passes(self):
+        html = page(f"<h1>{AR}</h1>",
+                    css="body{font-family:Cairo}a{outline:none}"
+                        "a:focus-visible{outline:2px solid teal}")
+        self.assertNotIn("R10", found(html))
+
+    def test_every_finding_has_fix(self):
+        for f in audit_file(SAMPLES / "bad.html")["findings"]:
+            self.assertTrue(f["fix"] and f["detail"] and f["severity"])
+
+
+if __name__ == "__main__":
+    unittest.main()
