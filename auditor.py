@@ -40,6 +40,21 @@ PHONE = re.compile(r"\+?\d[\d\s\-()]{6,}\d")
 EMAIL_URL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|https?://\S+|www\.\S+")
 LATIN_RUN = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[ .\-/@#][A-Za-z0-9]+)*")
 ISOLATE_OPEN = "\u2066\u2067\u2068"  # LRI RLI FSI
+ISOLATE_CLOSE = chr(0x2069)  # PDI
+
+
+def _inside_isolate(text, pos):
+    """هل الموضع داخل عزل اتجاه مفتوح (LRI/RLI/FSI بلا PDI مقابل قبله)؟
+    العزل بأحرف الاتجاه إصلاح صحيح كـ<bdi>، فيُحترم في كل القواعد."""
+    depth = 0
+    for c in text[:pos]:
+        if c in ISOLATE_OPEN:
+            depth += 1
+        elif c == ISOLATE_CLOSE:
+            depth -= 1
+    return depth > 0
+
+
 ARABIC_FONTS = [
     "noto naskh arabic", "noto kufi arabic", "noto sans arabic",
     "cairo", "tajawal", "amiri", "ibm plex sans arabic", "almarai",
@@ -97,8 +112,11 @@ class Doc(HTMLParser):
     def _record_common(self, tag, a):
         if a.get("id"):
             self.ids.add(a["id"])
-        ti = a.get("tabindex")
-        if ti and ti.strip().lstrip("+").isdigit() and int(ti) > 0:
+        # tabindex صالح عند المتصفح أرقام ASCII بإشارة اختيارية فقط؛ قيمة
+        # مشوهة (² تمرّ isdigit وتفشل int، أو ٢) يتجاهلها فنتجاهلها:
+        # لا انهيار ولا تخمين ولا إنذار على قيمة لا أثر لها فعليًا.
+        ti = (a.get("tabindex") or "").strip()
+        if re.fullmatch(r"[+-]?[0-9]+", ti) and int(ti) > 0:
             self.positive_tabindex += 1
         for attr in ("aria-labelledby", "aria-describedby"):
             if a.get(attr):
@@ -280,7 +298,7 @@ def audit(html_text, base_dir=None):
             continue
         for m in LATIN_RUN.finditer(text):
             seg = m.group(0).strip()
-            if len(LATIN.findall(seg)) < 4 or any(c in seg for c in ISOLATE_OPEN):
+            if len(LATIN.findall(seg)) < 4 or _inside_isolate(text, m.start()):
                 continue
             if "@" in seg or "://" in seg:
                 continue  # البريد/الرابط تغطيه R4 وحدها — لا ازدواج في العد
@@ -309,9 +327,10 @@ def audit(html_text, base_dir=None):
         for m in PHONE.finditer(text):
             seg = m.group(0).strip()
             if sum(c.isdigit() for c in seg) >= 7 and \
-                    not any(c in text[max(0, m.start()-2):m.start()] for c in ISOLATE_OPEN):
+                    not _inside_isolate(text, m.start()):
                 exposed.append(seg)
-        exposed += [m.group(0) for m in EMAIL_URL.finditer(text)]
+        exposed += [m.group(0) for m in EMAIL_URL.finditer(text)
+                    if not _inside_isolate(text, m.start())]
     if exposed:
         findings.append(finding("R4", "متوسط",
             f"{len(exposed)} رقمًا/هاتفًا/بريدًا/رابطًا داخل نص عربي بلا عزل",
@@ -512,9 +531,14 @@ def _structure(doc, arabic_dominant, total_letters):
 def _zoom_focus(doc):
     out = []
     vp = doc.viewport.lower().replace(" ", "")
-    max_scale = re.search(r"maximum-scale=([\d.]+)", vp)
+    # maximum-scale مشوهة (1.2.3 أو نقطة وحيدة) لا تنهار ولا تُخمَّن
+    # (لا نقرأ 1.2 من 1.2.3): تُتجاهل وحدها، وبقية viewport تُفحص عاديًا.
+    max_scale = re.search(r"maximum-scale=([^,;]+)", vp)
+    scale = float(max_scale.group(1)) if max_scale and re.fullmatch(
+        r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)(e[+-]?[0-9]+)?",
+        max_scale.group(1)) else None
     if "user-scalable=no" in vp or "user-scalable=0" in vp or \
-            (max_scale and float(max_scale.group(1)) < 2):
+            (scale is not None and scale < 2):
         out.append(finding("R10", "حرج", "viewport يمنع التكبير",
             f"المحتوى: «{doc.viewport}» — ضعيف البصر لا يستطيع تكبير النص العربي "
             "فيترك الصفحة (WCAG 1.4.4).",
