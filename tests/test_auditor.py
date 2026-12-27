@@ -116,6 +116,25 @@ class TestOriginalRules(unittest.TestCase):
     def test_r4_short_number_not_flagged(self):
         self.assertNotIn("R4", found(page(f"<p>{AR} في سنة 2026 ميلادية</p>")))
 
+    def test_unicode_isolate_controls_respected(self):
+        # عزل بأحرف الاتجاه (LRI/FSI…PDI) إصلاح صحيح كـ<bdi> تمامًا؛
+        # كان يُحترم للهاتف فقط ويُعلَّم زورًا للبريد والرابط والمقطع اللاتيني
+        lri, fsi, pdi = "⁦", "⁨", "⁩"
+        for body in (
+            f"<p>{AR} راسلنا {lri}contact@example.ma{pdi} اليوم</p>",
+            f"<p>{AR} راسلنا &#x2066;contact@example.ma&#x2069; اليوم</p>",
+            f"<p>{AR} زر {fsi}https://example.ma/x{pdi} اليوم</p>",
+            f"<p>{AR} عبر {lri}Digital-Portal/2{pdi} الرسمية</p>",
+        ):
+            got = found(page(body))
+            self.assertNotIn("R3", got, body)
+            self.assertNotIn("R4", got, body)
+
+    def test_closed_isolate_before_email_still_flagged(self):
+        # عزل أُغلق قبل البريد لا يحميه — لا إصلاح مفرط الاتساع
+        html = page(f"<p>{AR} ⁦شيء⁩ راسلنا contact@example.ma اليوم</p>")
+        self.assertIn("R4", found(html))
+
     def test_r5_physical_css(self):
         html = page(f"<p>{AR}</p>", css="body{font-family:'Cairo',sans-serif;margin-left:1rem}")
         self.assertIn("R5", found(html))
@@ -266,6 +285,49 @@ class TestStructureAndZoom(unittest.TestCase):
     def test_every_finding_has_fix(self):
         for f in audit_file(SAMPLES / "bad.html")["findings"]:
             self.assertTrue(f["fix"] and f["detail"] and f["severity"])
+
+
+class TestMalformedNumericAttrs(unittest.TestCase):
+    """قيم سمات مشوهة رقميًا (مجسّات 2026-12-26): لا انهيار ولا تخمين؛
+    المتصفح يتجاهلها فتُتجاهل، دون إخفاء نتيجة حقيقية مجاورة."""
+
+    def test_tabindex_superscript_digit_no_crash_no_finding(self):
+        # "²".isdigit() صحيحة في Python لكن int() يفشل؛ والمتصفح يتجاهلها
+        html = page(f"<h1>{AR}</h1><div tabindex='²'>x</div>")
+        self.assertNotIn("R9", found(html))
+
+    def test_tabindex_arabic_indic_digit_ignored_like_browser(self):
+        # HTML لا يقبل إلا أرقام ASCII في tabindex؛ ٢ لا أثر لها فعليًا
+        html = page(f"<h1>{AR}</h1><div tabindex='٢'>x</div>")
+        self.assertNotIn("R9", found(html))
+
+    def test_malformed_tabindex_does_not_hide_real_positive(self):
+        html = page(f"<h1>{AR}</h1><div tabindex='²'>x</div>"
+                    f"<div tabindex='3'>y</div>")
+        self.assertIn("R9", found(html))
+
+    def test_maximum_scale_malformed_no_crash_no_finding(self):
+        for value in ("1.2.3", ".", "1..5", "abc"):
+            html = page(f"<h1>{AR}</h1>", head_extra=
+                        f'<meta name="viewport" content="width=device-width, '
+                        f'maximum-scale={value}">')
+            self.assertNotIn("R10", found(html), value)
+
+    def test_malformed_maximum_scale_does_not_hide_user_scalable_no(self):
+        html = page(f"<h1>{AR}</h1>", head_extra=
+                    '<meta name="viewport" content="width=device-width, '
+                    'user-scalable=no, maximum-scale=1.2.3">')
+        self.assertIn("حرج", severities(html, "R10"))
+
+    def test_maximum_scale_real_values_unchanged(self):
+        low = page(f"<h1>{AR}</h1>", head_extra=
+                   '<meta name="viewport" content="width=device-width, '
+                   'maximum-scale=1.0">')
+        self.assertIn("حرج", severities(low, "R10"))
+        ok = page(f"<h1>{AR}</h1>", head_extra=
+                  '<meta name="viewport" content="width=device-width, '
+                  'maximum-scale=5">')
+        self.assertNotIn("R10", found(ok))
 
 
 if __name__ == "__main__":
