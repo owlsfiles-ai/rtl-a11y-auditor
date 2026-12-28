@@ -1,5 +1,14 @@
 # rtl-a11y-auditor — مدقق وصولية عربي RTL
 
+<!-- downloads:start -->
+## ⬇️ التحميل | Download
+
+- [rtl-a11y-auditor-v0.1.0.zip](https://github.com/owlsfiles-ai/rtl-a11y-auditor/releases/download/v0.1.0/rtl-a11y-auditor-v0.1.0.zip)
+- [SHA256SUMS.txt](https://github.com/owlsfiles-ai/rtl-a11y-auditor/releases/download/v0.1.0/SHA256SUMS.txt)
+- [صفحة الإصدارات | All releases](https://github.com/owlsfiles-ai/rtl-a11y-auditor/releases)
+<!-- downloads:end -->
+
+
 Static accessibility auditor for Arabic (RTL) web pages: the Arabic-specific
 failures general tools miss — declared language vs. actual text, missing
 `dir=rtl`, un-isolated phone numbers/emails that render reversed, physical CSS
