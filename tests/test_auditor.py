@@ -330,5 +330,79 @@ class TestMalformedNumericAttrs(unittest.TestCase):
         self.assertNotIn("R10", found(ok))
 
 
+class TestDirAutoEffectiveDirection(unittest.TestCase):
+    """dir=auto يحسمه المتصفح بأول حرف قوي الاتجاه في النص، لا حرفيًا:
+    عربي الأول يعني RTL فعليًا (لا R2 كاذب، وحقل البريد يرث RTL فيُعلَّم
+    R7)، ولاتيني الأول يعني LTR فعليًا فيبقى R2 حرجًا صادقًا."""
+
+    EMAIL = ("<label for='e'>البريد</label>"
+             "<input id='e' type='email' autocomplete='email'>")
+
+    def test_auto_arabic_first_no_false_r2(self):
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar" dir="auto"')
+        self.assertNotIn("R2", found(html))
+
+    def test_auto_arabic_first_email_inherits_rtl_flagged_r7(self):
+        html = page(f"<h1>{AR}</h1>{self.EMAIL}", attrs='lang="ar" dir="auto"')
+        got = found(html)
+        self.assertNotIn("R2", got)
+        self.assertIn("متوسط", severities(html, "R7"))
+
+    def test_auto_arabic_first_email_with_ltr_or_auto_passes(self):
+        for d in ("ltr", "auto"):
+            html = page(f"<h1>{AR}</h1><label for='e'>البريد</label>"
+                        f"<input id='e' type='email' dir='{d}' "
+                        f"autocomplete='email'>",
+                        attrs='lang="ar" dir="auto"')
+            self.assertNotIn("R7", found(html), d)
+            self.assertNotIn("R2", found(html), d)
+
+    def test_auto_latin_first_still_critical_r2(self):
+        # أول حرف قوي لاتيني: المتصفح يحسم LTR رغم غلبة العربية بعده
+        html = page(f"<p>Welcome</p><h1>{AR} {AR}</h1>{self.EMAIL}",
+                    attrs='lang="ar" dir="auto"')
+        self.assertIn("حرج", severities(html, "R2"))
+        # والحقل يرث LTR الفعلي فلا R7 اتجاه — الاتساق لا الازدواج
+        self.assertNotIn("R7", found(html))
+
+    def test_dir_ltr_arabic_still_critical_r2(self):
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar" dir="ltr"')
+        self.assertIn("حرج", severities(html, "R2"))
+
+    def test_auto_weak_chars_first_skipped_to_arabic(self):
+        # أرقام وترقيم أولًا ليست قوية الاتجاه؛ الحسم لأول حرف قوي بعده
+        html = page(f"<p>123 +212 — (2026)</p><h1>{AR}</h1>{self.EMAIL}",
+                    attrs='lang="ar" dir="auto"')
+        self.assertNotIn("R2", found(html))
+        self.assertIn("R7", found(html))
+
+    def test_auto_first_strong_script_classes(self):
+        # عبري (R) أولًا يحسم RTL، ويوناني (L) أولًا يحسم LTR كاللاتيني
+        he = page(f"<p>שלום</p><h1>{AR} {AR}</h1>", attrs='lang="ar" dir="auto"')
+        self.assertNotIn("R2", found(he))
+        el = page(f"<p>Καλημέρα</p><h1>{AR} {AR}</h1>", attrs='lang="ar" dir="auto"')
+        self.assertIn("R2", found(el))
+
+    def test_auto_skips_isolated_subtrees(self):
+        # نص داخل dir=ltr أو <bdi> لا يحسم اتجاه الصفحة عند المتصفح
+        for first in ("<span dir='ltr'>Welcome</span>", "<bdi>Welcome</bdi>"):
+            html = page(f"{first}<h1>{AR}</h1>", attrs='lang="ar" dir="auto"')
+            self.assertNotIn("R2", found(html), first)
+
+    def test_auto_no_strong_char_defaults_ltr_at_root(self):
+        # أرقام عربية مشرقية فقط: لا حرف قوي، فالافتراضي عند الجذر LTR
+        html = page("<p>" + "١٢٣٤٥٦٧٨٩٠ " * 4 + "</p>",
+                    attrs='lang="ar" dir="auto"')
+        self.assertIn("R2", found(html))
+        self.assertEqual(audit(html)["stats"]["effective_dir"], "ltr")
+
+    def test_effective_dir_reported_in_stats(self):
+        ar_first = page(f"<h1>{AR}</h1>", attrs='lang="ar" dir=" AUTO "')
+        self.assertEqual(audit(ar_first)["stats"]["effective_dir"], "rtl")
+        self.assertNotIn("R2", found(ar_first))
+        rtl = page(f"<h1>{AR}</h1>", attrs='lang="ar" dir="rtl"')
+        self.assertEqual(audit(rtl)["stats"]["effective_dir"], "rtl")
+
+
 if __name__ == "__main__":
     unittest.main()
