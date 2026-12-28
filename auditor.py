@@ -11,7 +11,7 @@
 
 القواعد:
   R1  تطابق lang المعلنة مع النص الفعلي (مع استثناء fa/ur/ps بالحرف العربي)
-  R2  dir=rtl عند غلبة العربية
+  R2  dir=rtl عند غلبة العربية (dir=auto يُحسم بأول حرف قوي الاتجاه)
   R3  مقاطع لاتينية معرّضة لانعكاس فعلي (ترقيم/أرقام ملاصقة) بلا عزل
   R4  عزل الأرقام والهواتف والبريد والروابط داخل سياق عربي
   R5  CSS فيزيائي (left/right) مقابل منطقي — مضمّن وخارجي محلي
@@ -32,6 +32,7 @@ import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
+from unicodedata import bidirectional
 from urllib.parse import unquote, urlparse
 
 ARABIC = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
@@ -53,6 +54,20 @@ def _inside_isolate(text, pos):
         elif c == ISOLATE_CLOSE:
             depth -= 1
     return depth > 0
+
+
+def _first_strong_dir(text):
+    """اتجاه أول حرف قوي الاتجاه في النص، أو None إن لم يوجد.
+    صنف الاتجاه الثنائي L (لاتيني ويوناني وسيريلي…) يحسم ltr،
+    وR/AL (عبري وعربي) يحسم rtl؛ الأرقام والترقيم والتشكيل
+    ضعيفة أو محايدة فتُتخطى — هكذا يحسم المتصفح dir=auto."""
+    for c in text:
+        cls = bidirectional(c)
+        if cls == "L":
+            return "ltr"
+        if cls in ("R", "AL"):
+            return "rtl"
+    return None
 
 
 ARABIC_FONTS = [
@@ -261,6 +276,17 @@ def audit(html_text, base_dir=None):
     arabic_dominant = total >= 20 and ar_ratio >= 0.5
     lang = (doc.html_attrs.get("lang") or "").strip().lower()
     direction = (doc.html_attrs.get("dir") or "").strip().lower()
+    # الاتجاه الفعلي للصفحة: dir=auto يحسمه أول حرف قوي في النص المرئي
+    # خارج المقاطع المعزولة (dir على عنصر فرعي أو <bdi> لا يحسم اتجاه
+    # أصله)، وغياب حرف قوي أو قيمة غائبة/غير صالحة عند الجذر يعني ltr.
+    # R2 وR7 يحكمان على الفعلي لا الحرفي، فلا إنذار كاذب ولا فوات.
+    if direction in ("rtl", "ltr"):
+        effective_dir = direction
+    elif direction == "auto":
+        effective_dir = _first_strong_dir(
+            " ".join(t for t, isolated in doc.texts if not isolated)) or "ltr"
+    else:
+        effective_dir = "ltr"
     rtl_script_lang = lang.split("-")[0] in RTL_SCRIPT_LANGS
     target_page = arabic_dominant or lang.startswith("ar")
 
@@ -282,11 +308,19 @@ def audit(html_text, base_dir=None):
             "غياب lang يخالف WCAG 3.1.1 مهما كانت اللغة.",
             'أضف lang المناسبة إلى <html>.'))
 
-    # R2 — dir
-    if arabic_dominant and direction != "rtl":
-        findings.append(finding("R2", "حرج", "لا dir=rtl رغم غلبة العربية" if not direction
-            else f"dir=\"{direction}\" رغم غلبة العربية",
-            "ترتيب الأعمدة وعلامات الترقيم والأرقام قد تنعكس بصريًا عن ترتيب القراءة.",
+    # R2 — dir (على الاتجاه الفعلي: auto العربي الأول RTL فلا إنذار)
+    if arabic_dominant and effective_dir != "rtl":
+        if not direction:
+            title = "لا dir=rtl رغم غلبة العربية"
+        elif direction == "auto":
+            title = "dir=\"auto\" لم يُحسم إلى RTL رغم غلبة العربية"
+        else:
+            title = f"dir=\"{direction}\" رغم غلبة العربية"
+        findings.append(finding("R2", "حرج", title,
+            "ترتيب الأعمدة وعلامات الترقيم والأرقام قد تنعكس بصريًا عن ترتيب القراءة."
+            + (" أول حرف قوي الاتجاه في الصفحة غير عربي (أو لا حرف قوي"
+               " أصلًا فيسود افتراضي LTR)، فلم يحسم المتصفح auto إلى RTL؛"
+               " dir=auto لا يكفي هنا." if direction == "auto" else ""),
             'أضف dir="rtl" إلى <html>، وdir="ltr" للمقاطع الأجنبية وحدها.'))
 
     # R3 — لاتيني معرّض لانعكاس فعلي فقط: خوارزمية الاتجاه الثنائي تعرض
@@ -388,14 +422,14 @@ def audit(html_text, base_dir=None):
                 "أضف خطًا عربيًا قبل الاحتياطي العام، مثل 'Noto Naskh Arabic' أو 'IBM Plex Sans Arabic'."))
 
     if target_page:
-        findings += _forms(doc, direction)
+        findings += _forms(doc, effective_dir)
         findings += _names(doc, arabic_dominant)
         findings += _structure(doc, arabic_dominant, total)
         findings += _zoom_focus(doc)
 
     stats = {"arabic_chars": ar, "latin_chars": la,
              "arabic_ratio": round(ar_ratio, 3), "lang": lang or None,
-             "dir": direction or None,
+             "dir": direction or None, "effective_dir": effective_dir,
              "css_scanned": css_scanned, "css_unscanned": css_unscanned}
     return {"stats": stats, "findings": findings}
 
@@ -407,7 +441,7 @@ def _labelled(doc, ctl):
                 or (a.get("aria-labelledby") or "").strip())
 
 
-def _forms(doc, direction):
+def _forms(doc, effective_dir):
     out, unlabeled, wrong_dir, no_autocomplete = [], [], [], []
     for ctl in doc.controls:
         a, tag = ctl["attrs"], ctl["tag"]
@@ -419,7 +453,7 @@ def _forms(doc, direction):
             hint = " (placeholder وحده ليس تسمية: يختفي عند الكتابة ولا يُنطق دائمًا)" \
                 if a.get("placeholder") else ""
             unlabeled.append(f"{tag}[{typ}] «{name}»{hint}")
-        if typ in ("email", "tel", "url") and direction == "rtl" \
+        if typ in ("email", "tel", "url") and effective_dir == "rtl" \
                 and (a.get("dir") or "").lower() not in ("ltr", "auto"):
             wrong_dir.append(f"{typ} «{name}»")
         if typ in ("email", "tel") and not a.get("autocomplete"):
@@ -564,7 +598,9 @@ def report_ar(name, result):
     counts = {sev: sum(1 for f in fs if f["severity"] == sev) for sev in SEV_ORDER}
     lines = [f"# تقرير تدقيق RTL والوصولية العربية — {name}", "",
              f"- حروف عربية: {s['arabic_chars']} | لاتينية: {s['latin_chars']} | نسبة العربية: {s['arabic_ratio']:.0%}",
-             f"- lang المعلنة: {s['lang'] or '—'} | dir: {s['dir'] or '—'}",
+             f"- lang المعلنة: {s['lang'] or '—'} | dir: {s['dir'] or '—'}"
+             + (f" (فعليًا {s['effective_dir']} بأول حرف قوي)"
+                if s["dir"] == "auto" else ""),
              f"- CSS مفحوص محليًا: {len(s['css_scanned'])}"
              + (f" ({'، '.join(s['css_scanned'])})" if s["css_scanned"] else ""),
              ]
