@@ -11,7 +11,10 @@
 
 القواعد:
   R1  تطابق lang المعلنة مع النص الفعلي (مع استثناء fa/ur/ps بالحرف العربي)
-  R2  dir=rtl عند غلبة العربية (dir=auto يُحسم بأول حرف قوي الاتجاه)
+  R2  dir=rtl عند غلبة العربية (الاتجاه الفعلي من أقرب سلف معلن:
+      dir على <body> يحكم المحتوى ويتقدم على <html>، وdir=auto
+      يُحسم بأول حرف قوي الاتجاه؛ أما direction في CSS فلا تُقرأ —
+      حد معلن يحتاج نموذج تتابع ومحددات)
   R3  مقاطع لاتينية معرّضة لانعكاس فعلي (ترقيم/أرقام ملاصقة) بلا عزل
   R4  عزل الأرقام والهواتف والبريد والروابط داخل سياق عربي
   R5  CSS فيزيائي (left/right) مقابل منطقي — مضمّن وخارجي محلي
@@ -105,6 +108,7 @@ class Doc(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.html_attrs = {}
+        self.body_attrs = None   # سمات أول <body> (وما دُمج من لاحقاته)
         self.stack = []          # dicts: tag, attrs, text[]
         self.texts = []          # (text, isolated_bool)
         self.css_chunks = []     # (css, origin)
@@ -144,6 +148,13 @@ class Doc(HTMLParser):
         self._record_common(tag, a)
         if tag == "html":
             self.html_attrs = a
+        if tag == "body":
+            if self.body_attrs is None:
+                self.body_attrs = a
+            else:
+                # وسم <body> ثانٍ يدمج المتصفح سماته الناقصة في الأول
+                for k, v in a.items():
+                    self.body_attrs.setdefault(k, v)
         if "style" in a and a["style"]:
             self.css_chunks.append((a["style"], f"style على <{tag}>"))
         if tag == "style":
@@ -208,8 +219,12 @@ class Doc(HTMLParser):
             el["text"].append(data)
         if any(el["tag"] == "title" for el in self.stack):
             return
-        isolated = any(el["tag"] == "bdi" or "dir" in el["attrs"]
-                       for el in self.stack[1:])
+        # dir على <html>/<body> اتجاه صفحة لا عزل مقطع، فلا يكتم R3/R4
+        # ولا يحسم وحده؛ العزل ما كان على عنصر داخل المحتوى أو <bdi>.
+        isolated = any(el["tag"] == "bdi" or
+                       ("dir" in el["attrs"]
+                        and el["tag"] not in ("html", "body"))
+                       for el in self.stack)
         self.texts.append((data, isolated))
 
 
@@ -275,11 +290,26 @@ def audit(html_text, base_dir=None):
     ar_ratio = (ar / total) if total else 0.0
     arabic_dominant = total >= 20 and ar_ratio >= 0.5
     lang = (doc.html_attrs.get("lang") or "").strip().lower()
-    direction = (doc.html_attrs.get("dir") or "").strip().lower()
-    # الاتجاه الفعلي للصفحة: dir=auto يحسمه أول حرف قوي في النص المرئي
-    # خارج المقاطع المعزولة (dir على عنصر فرعي أو <bdi> لا يحسم اتجاه
-    # أصله)، وغياب حرف قوي أو قيمة غائبة/غير صالحة عند الجذر يعني ltr.
-    # R2 وR7 يحكمان على الفعلي لا الحرفي، فلا إنذار كاذب ولا فوات.
+
+    def declared_dir(attrs):
+        v = ((attrs or {}).get("dir") or "").strip().lower()
+        return v if v in ("rtl", "ltr", "auto") else ""
+
+    # الاتجاه الحاكم للمحتوى من أقرب سلف معلن: dir صالحة على <body>
+    # تتقدم على <html> (المحتوى يعيش في body والمتصفح يورّث منه)،
+    # وقيمة غير صالحة على body يتجاهلها المتصفح فيرث من html.
+    # dir=auto يحسمه أول حرف قوي في النص المرئي خارج المقاطع المعزولة
+    # (dir على عنصر فرعي أو <bdi> لا يحسم اتجاه أصله)، وغياب حرف قوي
+    # أو قيمة غائبة/غير صالحة عند الجذر يعني ltr. R2 وR7 يحكمان على
+    # الفعلي لا الحرفي، فلا إنذار كاذب ولا فوات.
+    body_dir = declared_dir(doc.body_attrs)
+    html_dir = declared_dir(doc.html_attrs)
+    if body_dir:
+        direction, dir_source = body_dir, "body"
+    elif html_dir:
+        direction, dir_source = html_dir, "html"
+    else:
+        direction, dir_source = "", None
     if direction in ("rtl", "ltr"):
         effective_dir = direction
     elif direction == "auto":
@@ -308,20 +338,28 @@ def audit(html_text, base_dir=None):
             "غياب lang يخالف WCAG 3.1.1 مهما كانت اللغة.",
             'أضف lang المناسبة إلى <html>.'))
 
-    # R2 — dir (على الاتجاه الفعلي: auto العربي الأول RTL فلا إنذار)
+    # R2 — dir (على الاتجاه الفعلي: auto العربي الأول RTL فلا إنذار،
+    # وdir على <body> يحكم المحتوى ولو خالف <html>)
     if arabic_dominant and effective_dir != "rtl":
+        on_body = dir_source == "body"
         if not direction:
             title = "لا dir=rtl رغم غلبة العربية"
         elif direction == "auto":
             title = "dir=\"auto\" لم يُحسم إلى RTL رغم غلبة العربية"
         else:
             title = f"dir=\"{direction}\" رغم غلبة العربية"
+        if on_body:
+            title += " (على <body>)"
         findings.append(finding("R2", "حرج", title,
             "ترتيب الأعمدة وعلامات الترقيم والأرقام قد تنعكس بصريًا عن ترتيب القراءة."
+            + (" dir على <body> هو الحاكم للمحتوى ويتقدم على <html>،"
+               " فإصلاح <html> وحده لا يكفي." if on_body else "")
             + (" أول حرف قوي الاتجاه في الصفحة غير عربي (أو لا حرف قوي"
                " أصلًا فيسود افتراضي LTR)، فلم يحسم المتصفح auto إلى RTL؛"
                " dir=auto لا يكفي هنا." if direction == "auto" else ""),
-            'أضف dir="rtl" إلى <html>، وdir="ltr" للمقاطع الأجنبية وحدها.'))
+            ('غيّر dir على <body> إلى "rtl" (أو احذفه وأضف dir="rtl" إلى '
+             '<html>)، وdir="ltr" للمقاطع الأجنبية وحدها.' if on_body else
+             'أضف dir="rtl" إلى <html>، وdir="ltr" للمقاطع الأجنبية وحدها.')))
 
     # R3 — لاتيني معرّض لانعكاس فعلي فقط: خوارزمية الاتجاه الثنائي تعرض
     # اسمًا لاتينيًا مجردًا وسط جملة عربية عرضًا سليمًا، فلا نعلّمه (إنذار
@@ -429,7 +467,8 @@ def audit(html_text, base_dir=None):
 
     stats = {"arabic_chars": ar, "latin_chars": la,
              "arabic_ratio": round(ar_ratio, 3), "lang": lang or None,
-             "dir": direction or None, "effective_dir": effective_dir,
+             "dir": direction or None, "dir_source": dir_source,
+             "effective_dir": effective_dir,
              "css_scanned": css_scanned, "css_unscanned": css_unscanned}
     return {"stats": stats, "findings": findings}
 
@@ -599,6 +638,8 @@ def report_ar(name, result):
     lines = [f"# تقرير تدقيق RTL والوصولية العربية — {name}", "",
              f"- حروف عربية: {s['arabic_chars']} | لاتينية: {s['latin_chars']} | نسبة العربية: {s['arabic_ratio']:.0%}",
              f"- lang المعلنة: {s['lang'] or '—'} | dir: {s['dir'] or '—'}"
+             + (" (على <body> — يحكم المحتوى ويتقدم على <html>)"
+                if s.get("dir_source") == "body" else "")
              + (f" (فعليًا {s['effective_dir']} بأول حرف قوي)"
                 if s["dir"] == "auto" else ""),
              f"- CSS مفحوص محليًا: {len(s['css_scanned'])}"
@@ -612,7 +653,7 @@ def report_ar(name, result):
     for f in sorted(fs, key=lambda x: SEV_ORDER[x["severity"]]):
         lines += [f"## [{f['rule']}] {f['title']} — خطورة: {f['severity']}",
                   f["detail"], f"**الإصلاح المقترح:** {f['fix']}", ""]
-    lines.append("— فحص ثابت محلي: لا JavaScript ولا تباين ألوان محسوب ولا قارئ شاشة فعلي؛ "
+    lines.append("— فحص ثابت محلي: لا JavaScript ولا direction في CSS ولا تباين ألوان محسوب ولا قارئ شاشة فعلي؛ "
                  "ابدأ بالحرج ثم المتوسط، وأعد الفحص بعد الإصلاح.")
     return "\n".join(lines)
 
