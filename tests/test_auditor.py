@@ -404,5 +404,101 @@ class TestDirAutoEffectiveDirection(unittest.TestCase):
         self.assertEqual(audit(rtl)["stats"]["effective_dir"], "rtl")
 
 
+class TestBodyDirInheritance(unittest.TestCase):
+    """الاتجاه الفعلي للمحتوى يُورث من أقرب سلف معلن: dir على <body>
+    يحكم المحتوى ويتقدم على <html> (هكذا المتصفح). كان الفحص يقرأ
+    <html> وحده: body rtl إنذار R2 حرج كاذب وفوات R7، وhtml rtl مع
+    body ltr فوات R2، وdir على body يكتم R3/R4 كأنه عزل مقطع."""
+
+    EMAIL = ("<label for='e'>البريد</label>"
+             "<input id='e' type='email' autocomplete='email'>")
+
+    def bpage(self, body_inner, html_attrs='lang="ar"', body_attrs=""):
+        return (f"<html {html_attrs}><head><title>صفحة عربية للاختبار</title>"
+                f"<style>body{{font-family:'Noto Naskh Arabic',sans-serif}}"
+                f"</style></head><body {body_attrs}><main>{body_inner}"
+                f"</main></body></html>")
+
+    def test_body_rtl_no_false_r2(self):
+        html = self.bpage(f"<h1>{AR}</h1>", body_attrs='dir="rtl"')
+        self.assertNotIn("R2", found(html))
+        stats = audit(html)["stats"]
+        self.assertEqual(stats["effective_dir"], "rtl")
+        self.assertEqual(stats["dir_source"], "body")
+
+    def test_body_rtl_email_inherits_rtl_flagged_r7(self):
+        html = self.bpage(f"<h1>{AR}</h1>{self.EMAIL}", body_attrs='dir="rtl"')
+        self.assertNotIn("R2", found(html))
+        self.assertIn("متوسط", severities(html, "R7"))
+
+    def test_body_rtl_overrides_html_ltr(self):
+        html = self.bpage(f"<h1>{AR}</h1>", html_attrs='lang="ar" dir="ltr"',
+                          body_attrs='dir="rtl"')
+        self.assertNotIn("R2", found(html))
+
+    def test_body_ltr_overrides_html_rtl_still_critical_r2(self):
+        html = self.bpage(f"<h1>{AR}</h1>{self.EMAIL}",
+                          html_attrs='lang="ar" dir="rtl"',
+                          body_attrs='dir="ltr"')
+        self.assertIn("حرج", severities(html, "R2"))
+        # الحقل يرث LTR الفعلي فلا R7 اتجاه — الاتساق لا الازدواج
+        self.assertNotIn("R7", found(html))
+
+    def test_body_auto_arabic_first_no_r2_email_r7(self):
+        html = self.bpage(f"<h1>{AR}</h1>{self.EMAIL}", body_attrs='dir="auto"')
+        self.assertNotIn("R2", found(html))
+        self.assertIn("R7", found(html))
+
+    def test_body_auto_latin_first_still_critical_r2(self):
+        html = self.bpage(f"<p>Welcome</p><h1>{AR} {AR}</h1>",
+                          body_attrs='dir="auto"')
+        self.assertIn("حرج", severities(html, "R2"))
+
+    def test_body_rtl_overrides_html_auto_latin_first(self):
+        html = self.bpage(f"<p>Welcome</p><h1>{AR} {AR}</h1>",
+                          html_attrs='lang="ar" dir="auto"',
+                          body_attrs='dir="rtl"')
+        self.assertNotIn("R2", found(html))
+
+    def test_body_auto_overrides_html_rtl_latin_first(self):
+        html = self.bpage(f"<p>Welcome</p><h1>{AR} {AR}</h1>",
+                          html_attrs='lang="ar" dir="rtl"',
+                          body_attrs='dir="auto"')
+        self.assertIn("حرج", severities(html, "R2"))
+
+    def test_invalid_body_dir_falls_back_to_html(self):
+        # قيمة dir غير صالحة يتجاهلها المتصفح فيرث من <html>
+        html = self.bpage(f"<h1>{AR}</h1>", html_attrs='lang="ar" dir="rtl"',
+                          body_attrs='dir="sideways"')
+        self.assertNotIn("R2", found(html))
+        self.assertEqual(audit(html)["stats"]["dir_source"], "html")
+        bare = self.bpage(f"<h1>{AR}</h1>", body_attrs='dir="sideways"')
+        self.assertIn("R2", found(bare))
+
+    def test_body_dir_does_not_suppress_r3_r4(self):
+        # dir على body اتجاه صفحة لا عزل مقطع: الهاتف والمقطع اللاتيني
+        # بترقيم ملاصق يبقيان معرّضين كما في html dir=rtl تمامًا
+        html = self.bpage(
+            f"<h1>{AR}</h1><p>{AR} اتصل +212 6 12 34 56 78 عبر "
+            f"Digital-Portal/2 الآن</p>", body_attrs='dir="rtl"')
+        got = found(html)
+        self.assertNotIn("R2", got)
+        self.assertIn("R3", got)
+        self.assertIn("R4", got)
+
+    def test_second_body_tag_dir_merged_like_browser(self):
+        html = (f"<html lang='ar'><head><title>صفحة عربية</title>"
+                f"<style>body{{font-family:Cairo}}</style></head>"
+                f"<body><body dir='rtl'><main><h1>{AR}</h1></main>"
+                f"</body></html>")
+        self.assertNotIn("R2", found(html))
+
+    def test_css_direction_is_declared_limit_still_r2(self):
+        # حد معلن لا إصلاح: direction في CSS لا تُقرأ (تحتاج نموذج
+        # تتابع/محددات) — يُثبَّت السلوك هنا حتى لا يتغير صامتًا
+        html = self.bpage(f"<h1>{AR}</h1>", body_attrs='style="direction:rtl"')
+        self.assertIn("R2", found(html))
+
+
 if __name__ == "__main__":
     unittest.main()
