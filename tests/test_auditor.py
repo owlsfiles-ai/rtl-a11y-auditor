@@ -493,11 +493,156 @@ class TestBodyDirInheritance(unittest.TestCase):
                 f"</body></html>")
         self.assertNotIn("R2", found(html))
 
-    def test_css_direction_is_declared_limit_still_r2(self):
-        # حد معلن لا إصلاح: direction في CSS لا تُقرأ (تحتاج نموذج
-        # تتابع/محددات) — يُثبَّت السلوك هنا حتى لا يتغير صامتًا
+    def test_css_direction_inline_body_rtl_no_false_r2(self):
+        # كان حدًا معلنًا: direction:rtl في style على body كانت تطلق
+        # R2 حرجًا كاذبًا رغم أن المتصفح يعرض الصفحة RTL فعلًا
         html = self.bpage(f"<h1>{AR}</h1>", body_attrs='style="direction:rtl"')
+        self.assertNotIn("R2", found(html))
+        self.assertEqual(audit(html)["stats"]["effective_dir"], "rtl")
+
+    def test_css_direction_stylesheet_html_and_root(self):
+        for css in ("html{direction:rtl}", ":root{direction:rtl}",
+                    "body{direction:rtl}"):
+            html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                        css=css + "body{font-family:'Noto Naskh Arabic'}")
+            self.assertNotIn("R2", found(html), css)
+
+    def test_css_ltr_overrides_dir_rtl_still_r2(self):
+        # CSS المؤلف تتقدم على dir: صفحة dir=rtl بقاعدة ltr معروضة
+        # LTR فعلًا، فالإنذار صحيح ويُسمّي مصدره
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar" dir="rtl"',
+                    css="html{direction:ltr}"
+                        "body{font-family:'Noto Naskh Arabic'}")
+        result = audit(html)
+        self.assertIn("R2", {f["rule"] for f in result["findings"]})
+        title = [f["title"] for f in result["findings"]
+                 if f["rule"] == "R2"][0]
+        self.assertIn("CSS", title)
+
+    def test_body_css_ltr_overrides_html_rtl(self):
+        html = self.bpage(f"<h1>{AR}</h1>",
+                          html_attrs='lang="ar" dir="rtl"',
+                          body_attrs='style="direction:ltr"')
         self.assertIn("R2", found(html))
+
+    def test_body_dir_rtl_overrides_html_css_ltr(self):
+        # dir على body تعيّن اتجاه body نفسه فتتقدم على موروث html
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                    css="html{direction:ltr}"
+                        "body{font-family:'Noto Naskh Arabic'}")
+        html = html.replace("<body>", '<body dir="rtl">')
+        self.assertNotIn("R2", found(html))
+
+    def test_css_direction_in_media_query_does_not_resolve(self):
+        # direction مشروطة بعرض الشاشة لا تحسم اتجاه الصفحة
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                    css="@media (max-width:600px){body{direction:rtl}}"
+                        "body{font-family:'Noto Naskh Arabic'}")
+        self.assertIn("R2", found(html))
+
+    def test_css_direction_class_selector_not_page_direction(self):
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                    css=".wrap{direction:rtl}"
+                        "body{font-family:'Noto Naskh Arabic'}")
+        self.assertIn("R2", found(html))
+
+    def test_css_important_beats_inline_and_later_rule_wins(self):
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                    css="body{direction:rtl !important}"
+                        "body{font-family:'Noto Naskh Arabic'}")
+        html = html.replace("<body>", '<body style="direction:ltr">')
+        self.assertNotIn("R2", found(html))
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                    css="html{direction:rtl}html{direction:ltr}"
+                        "body{font-family:'Noto Naskh Arabic'}")
+        self.assertIn("R2", found(html))
+
+    def test_css_rtl_email_field_r7(self):
+        # الاتجاه الفعلي من CSS يحكم R7 أيضًا: حقل بريد يرث RTL
+        html = self.bpage(
+            f"<h1>{AR}</h1><label for='e'>البريد</label>"
+            "<input id='e' type='email' autocomplete='email'>",
+            body_attrs='style="direction:rtl"')
+        self.assertIn("R7", found(html))
+
+    def test_css_specificity_html_body_and_root(self):
+        # خصوصية أعلى تفوز ولو جاءت أولًا: تفويت R2 هو الأسوأ
+        for css in ("html body{direction:ltr}body{direction:rtl}",
+                    "html:root{direction:ltr}:root{direction:rtl}",
+                    ":root{direction:ltr}html{direction:rtl}"):
+            html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                        css=css + "body{font-family:'Noto Naskh Arabic'}")
+            self.assertIn("R2", found(html), css)
+
+    def test_css_important_inside_block_and_spaced(self):
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                    css="body{direction:ltr !important;direction:rtl}"
+                        "body{font-family:'Noto Naskh Arabic'}")
+        self.assertIn("R2", found(html))
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                    css="body{direction:rtl ! important}"
+                        "body{font-family:'Noto Naskh Arabic'}")
+        self.assertNotIn("R2", found(html))
+
+    def test_css_layer_loses_to_unlayered(self):
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                    css="body{direction:ltr}"
+                        "@layer{body{direction:rtl}}"
+                        "body{font-family:'Noto Naskh Arabic'}")
+        self.assertIn("R2", found(html))
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                    css="@layer{body{direction:rtl}}"
+                        "body{font-family:'Noto Naskh Arabic'}")
+        self.assertNotIn("R2", found(html))
+
+    def test_css_comments_and_brace_in_string(self):
+        html = self.bpage(f"<h1>{AR}</h1>",
+                          body_attrs='style="/*x*/direction:rtl"')
+        self.assertNotIn("R2", found(html))
+        html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                    css='body{content:"}";direction:rtl}'
+                        "body{font-family:'Noto Naskh Arabic'}")
+        self.assertNotIn("R2", found(html))
+
+    def test_print_stylesheet_does_not_resolve_direction(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "print.css").write_text("body{direction:rtl}")
+            html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                        head_extra='<link rel="stylesheet" '
+                                   'href="print.css" media="print">')
+            self.assertIn("R2", found(html, base_dir=root))
+
+    def test_external_css_document_order(self):
+        # رابط قبل <style>: المضمّن اللاحق يفوز؛ وبعده: الخارجي يفوز
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "a.css").write_text("body{direction:ltr}")
+            link = '<link rel="stylesheet" href="a.css">'
+            html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                        css="body{direction:rtl}"
+                            "body{font-family:'Noto Naskh Arabic'}",
+                        head_extra=link)
+            self.assertNotIn("R2", found(html, base_dir=root))
+            html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                        css="body{font-family:'Noto Naskh Arabic'}")
+            html = html.replace("</head>", link + "</head>")
+            html = html.replace(
+                "body{font-family:'Noto Naskh Arabic'}",
+                "body{direction:rtl;font-family:'Noto Naskh Arabic'}")
+            self.assertIn("R2", found(html, base_dir=root))
+
+    def test_imported_css_before_importer(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "base.css").write_text("body{direction:ltr}")
+            (root / "main.css").write_text(
+                '@import "base.css";body{direction:rtl}')
+            html = page(f"<h1>{AR}</h1>", attrs='lang="ar"',
+                        css="body{font-family:'Noto Naskh Arabic'}",
+                        head_extra='<link rel="stylesheet" '
+                                   'href="main.css">')
+            self.assertNotIn("R2", found(html, base_dir=root))
 
 
 if __name__ == "__main__":
