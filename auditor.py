@@ -13,8 +13,10 @@
   R1  تطابق lang المعلنة مع النص الفعلي (مع استثناء fa/ur/ps بالحرف العربي)
   R2  dir=rtl عند غلبة العربية (الاتجاه الفعلي من أقرب سلف معلن:
       dir على <body> يحكم المحتوى ويتقدم على <html>، وdir=auto
-      يُحسم بأول حرف قوي الاتجاه؛ أما direction في CSS فلا تُقرأ —
-      حد معلن يحتاج نموذج تتابع ومحددات)
+      يُحسم بأول حرف قوي الاتجاه؛ وdirection في CSS تُقرأ في
+      صورها غير الملتبسة فقط: style مضمّن على html/body وقواعد
+      بمحدد html/body/:root خارج @media/@supports — ما عداها حد
+      معلن يحتاج نموذج تتابع كاملًا)
   R3  مقاطع لاتينية معرّضة لانعكاس فعلي (ترقيم/أرقام ملاصقة) بلا عزل
   R4  عزل الأرقام والهواتف والبريد والروابط داخل سياق عربي
   R5  CSS فيزيائي (left/right) مقابل منطقي — مضمّن وخارجي محلي
@@ -104,6 +106,21 @@ RTL_SCRIPT_LANGS = ("fa", "ur", "ps", "sd", "ckb")
 MAX_CSS_FILES, MAX_CSS_BYTES = 20, 1_000_000
 
 
+def _media_unconditional(media):
+    """هل تنطبق الورقة على الشاشة دون شرط؟ print وحدها لا،
+    واستعلام بخصائص (max-width…) مشروط فلا يحسم اتجاهًا."""
+    if not media:
+        return True
+    for query in media.lower().split(","):
+        q = query.strip()
+        if "(" in q:
+            continue
+        words = [w for w in q.split() if w not in ("only", "and")]
+        if not words or words[0] in ("all", "screen"):
+            return True
+    return False
+
+
 class Doc(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -111,9 +128,14 @@ class Doc(HTMLParser):
         self.body_attrs = None   # سمات أول <body> (وما دُمج من لاحقاته)
         self.stack = []          # dicts: tag, attrs, text[]
         self.texts = []          # (text, isolated_bool)
-        self.css_chunks = []     # (css, origin)
-        self.stylesheets = []    # hrefs of <link rel=stylesheet>
+        # [css, origin, unconditional] بترتيب المستند: رابط خارجي
+        # يحجز موضعه عند ظهوره ويُملأ لاحقًا، فالتتابع يرى الترتيب
+        # الحقيقي لا «الخارجي دائمًا أخيرًا». unconditional=False
+        # لورقة print/مشروطة: تُفحص R5/R6 ولا تحسم اتجاه الصفحة.
+        self.css_chunks = []
+        self.stylesheets = []    # (href, chunk) of <link rel=stylesheet>
         self._in_style = False
+        self._style_unconditional = True
         self.title = ""
         self.headings = []       # levels in order
         self.has_main = False
@@ -156,11 +178,17 @@ class Doc(HTMLParser):
                 for k, v in a.items():
                     self.body_attrs.setdefault(k, v)
         if "style" in a and a["style"]:
-            self.css_chunks.append((a["style"], f"style على <{tag}>"))
+            self.css_chunks.append([a["style"], f"style على <{tag}>", True])
         if tag == "style":
             self._in_style = True
-        if tag == "link" and "stylesheet" in (a.get("rel") or "").lower() and a.get("href"):
-            self.stylesheets.append(a["href"])
+            self._style_unconditional = _media_unconditional(a.get("media"))
+        rel = (a.get("rel") or "").lower().split()
+        if tag == "link" and "stylesheet" in rel and a.get("href") \
+                and "alternate" not in rel and "disabled" not in a:
+            chunk = [None, a["href"],
+                     _media_unconditional(a.get("media"))]
+            self.css_chunks.append(chunk)
+            self.stylesheets.append((a["href"], chunk))
         if tag == "meta" and (a.get("name") or "").lower() == "viewport":
             self.viewport = a.get("content") or ""
         if tag == "label" and a.get("for"):
@@ -211,7 +239,8 @@ class Doc(HTMLParser):
 
     def handle_data(self, data):
         if self._in_style:
-            self.css_chunks.append((data, "<style>"))
+            self.css_chunks.append(
+                [data, "<style>", self._style_unconditional])
             return
         if any(el["tag"] in ("script", "style") for el in self.stack):
             return
@@ -235,11 +264,14 @@ def finding(rule, severity, title, detail, fix):
 
 def _load_local_css(doc, base_dir):
     """يقرأ CSS المحلي المرتبط (و@import المحلي بعمق محدود). لا شبكة أبدًا.
-    يعيد (قائمة المفحوص، قائمة غير المفحوص مع السبب) — الصراحة بدل الثقة الزائفة."""
-    scanned, unscanned, queue = [], [], [(h, 0) for h in doc.stylesheets]
+    يعيد (قائمة المفحوص، قائمة غير المفحوص مع السبب) — الصراحة بدل الثقة الزائفة.
+    المحتوى يُملأ في موضع الرابط في المستند، والمستورَد بـ@import
+    يُدرج قبل مستورِده كما يفعل المتصفح."""
+    scanned, unscanned = [], []
+    queue = [(href, chunk, 0) for href, chunk in doc.stylesheets]
     seen = set()
     while queue and len(scanned) < MAX_CSS_FILES:
-        href, depth = queue.pop(0)
+        href, chunk, depth = queue.pop(0)
         href = href.strip()
         parsed = urlparse(href)
         if parsed.scheme in ("http", "https") or href.startswith("//"):
@@ -261,21 +293,178 @@ def _load_local_css(doc, base_dir):
             continue
         css = path.read_text(encoding="utf-8", errors="replace")
         scanned.append(href)
-        doc.css_chunks.append((css, href))
+        chunk[0] = css
         if depth < 2:
-            for imp in re.findall(r"@import\s+(?:url\()?['\"]([^'\")]+)['\"]", css):
-                queue.append((str(Path(rel).parent / imp), depth + 1))
+            # @import بوسائط media مشروطة لا يحسم اتجاهًا؛ البسيط فقط
+            for imp in re.findall(
+                    r"@import\s+(?:url\()?['\"]([^'\")]+)['\"]\s*;",
+                    css):
+                sub = [None, imp, chunk[2]]
+                doc.css_chunks.insert(doc.css_chunks.index(chunk), sub)
+                queue.append((str(Path(rel).parent / imp), sub,
+                              depth + 1))
+    # مواضع لم تُملأ (خارجي/مفقود) تُحذف من القائمة لا تُحسب CSS
+    doc.css_chunks = [c for c in doc.css_chunks if c[0] is not None]
     return scanned, unscanned
 
 
 def _css_rules(css_chunks):
     """(selector, declarations, origin) — تقسيم حدسي يكفي لاستثناء [dir=]."""
     rules = []
-    for css, origin in css_chunks:
+    for css, origin, _uncond in css_chunks:
         css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
         for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", css):
             rules.append((m.group(1).strip(), m.group(2), origin))
     return rules
+
+
+def _direction_decl(decls):
+    """إعلان direction الفائز في كتلة واحدة: (قيمة, !important) أو None.
+    داخل الكتلة يفوز !important على العادي مهما كان الترتيب، وبين
+    المتساويين يفوز الأخير — كما في المتصفح. التعليقات و«! important»
+    بمسافة صالحة. initial تعني ltr وinherit/unset تعنيان «ورّث»؛
+    revert وvar() تُتركان (تحتاجان تتابعًا كاملًا) فلا تُخمَّنان."""
+    decls = re.sub(r"/\*.*?\*/", "", decls, flags=re.S)
+    best = None                # (important, موضع, قيمة)
+    for pos, decl in enumerate(decls.split(";")):
+        if ":" not in decl:
+            continue
+        prop, _, value = decl.partition(":")
+        if prop.strip().lower() != "direction":
+            continue
+        value = value.strip().lower()
+        m = re.fullmatch(r"(rtl|ltr|initial|inherit|unset)"
+                         r"(\s*!\s*important)?", value)
+        if not m:
+            continue
+        val = {"initial": "ltr", "inherit": "inherit",
+               "unset": "inherit"}.get(m.group(1), m.group(1))
+        cand = (bool(m.group(2)), pos, val)
+        if best is None or cand[:2] > best[:2]:
+            best = cand
+    return (best[2], best[0]) if best else None
+
+
+def _strip_conditional_blocks(css):
+    """يحذف كتل @media/@supports/@container/@keyframes/@font-face
+    المتوازنة الأقواس: direction داخلها مشروط فلا يحسم اتجاه الصفحة
+    ولا يُحتسب، وإلا فاتنا R2 حقيقي على الشاشات الأخرى."""
+    out, i, n = [], 0, len(css)
+    pat = re.compile(r"@(?:media|supports|container|keyframes|"
+                     r"font-face|page|property)\b", re.I)
+    while i < n:
+        m = pat.search(css, i)
+        if not m:
+            out.append(css[i:])
+            break
+        brace = css.find("{", m.end())
+        semi = css.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            out.append(css[i:m.end()])
+            i = m.end()
+            continue
+        out.append(css[i:m.start()])
+        depth, j = 0, brace
+        while j < n:
+            if css[j] == "{":
+                depth += 1
+            elif css[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        i = j + 1
+    return "".join(out)
+
+
+def _extract_layer_blocks(css):
+    """يفصل كتل @layer {…} عن غير الطبقي: يعيد (غير_طبقي, [طبقي…]).
+    غير الطبقي يفوز على الطبقي في الإعلانات العادية."""
+    layered, out, i, n = [], [], 0, len(css)
+    pat = re.compile(r"@layer\b[^{;]*\{", re.I)
+    while i < n:
+        m = pat.search(css, i)
+        if not m:
+            out.append(css[i:])
+            break
+        out.append(css[i:m.start()])
+        depth, j = 1, m.end()
+        while j < n and depth:
+            if css[j] == "{":
+                depth += 1
+            elif css[j] == "}":
+                depth -= 1
+            j += 1
+        layered.append(css[m.end():j - 1])
+        i = j
+    return "".join(out), layered
+
+
+# محددات الصفحة المدعومة وخصوصيتها الحقيقية (معرّفات, أصناف, أنواع)
+_PAGE_SELECTORS = {
+    "html": ("html", (0, 0, 1)),
+    ":root": ("html", (0, 1, 0)),
+    "html:root": ("html", (0, 1, 1)),
+    "body": ("body", (0, 0, 1)),
+    "html body": ("body", (0, 0, 2)),
+    "html>body": ("body", (0, 0, 2)),
+}
+
+
+def _css_page_direction(doc):
+    """direction المعلنة في CSS على html/body بصورها غير الملتبسة.
+
+    مفتاح التتابع: (!important, غير طبقي, style مضمّن, الخصوصية
+    الثلاثية, ترتيب المستند). الأوراق المشروطة (print/@media) لا
+    تحسم. يعيد {tag: (قيمة, مصدر)}.
+    """
+    candidates = {"html": [], "body": []}
+    order = 0
+
+    def scan(css, origin, layered):
+        nonlocal order
+        # عبارات @import/@charset ليست قواعد؛ حذفها حتى لا تلتصق
+        # بمحدد القاعدة التالية («@import …;body{…}»)
+        css = re.sub(r"@(?:import|charset)\b[^;{]*;", "", css, flags=re.I)
+        # السلاسل المقتبسة تُفرَّغ حتى لا يكسر content:"}" تحليل القواعد
+        css = re.sub(r'"(?:\\.|[^"\\])*"', '""', css)
+        css = re.sub(r"'(?:\\.|[^'\\])*'", "''", css)
+        for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", css):
+            decl = _direction_decl(m.group(2))
+            if not decl:
+                continue
+            value, important = decl
+            for selector in m.group(1).split(","):
+                sel = re.sub(r"\s+", " ", selector.strip().lower())
+                sel = sel.replace(" > ", ">")
+                if sel not in _PAGE_SELECTORS:
+                    continue
+                tag, spec = _PAGE_SELECTORS[sel]
+                order += 1
+                candidates[tag].append(
+                    ((important, not layered, False, spec, order),
+                     value, f"css:{tag} ({origin})"))
+
+    for css, origin, unconditional in doc.css_chunks:
+        if origin.startswith("style على") or not unconditional:
+            continue
+        css = _strip_conditional_blocks(
+            re.sub(r"/\*.*?\*/", "", css, flags=re.S))
+        unlayered, layered_blocks = _extract_layer_blocks(css)
+        for block in layered_blocks:
+            scan(block, origin, layered=True)
+        scan(unlayered, origin, layered=False)
+    for tag, attrs in (("html", doc.html_attrs),
+                       ("body", doc.body_attrs or {})):
+        decl = _direction_decl(attrs.get("style") or "")
+        if decl:
+            value, important = decl
+            order += 1
+            candidates[tag].append(
+                ((important, True, True, (0, 0, 0), order), value,
+                 f"css:{tag} (style مضمّن)"))
+    return {tag: (max(c)[1], max(c)[2])
+            for tag, c in candidates.items() if c}
 
 
 def audit(html_text, base_dir=None):
@@ -310,13 +499,30 @@ def audit(html_text, base_dir=None):
         direction, dir_source = html_dir, "html"
     else:
         direction, dir_source = "", None
-    if direction in ("rtl", "ltr"):
-        effective_dir = direction
-    elif direction == "auto":
-        effective_dir = _first_strong_dir(
-            " ".join(t for t, isolated in doc.texts if not isolated)) or "ltr"
-    else:
-        effective_dir = "ltr"
+    # direction في CSS (المؤلف) تتقدم على تعيين dir في ورقة وكيل
+    # المستخدم للعنصر نفسه، وdir على body تتقدم على ما يورّث من
+    # html. الحسم عنصرًا عنصرًا: CSS العنصر، ثم dir العنصر، ثم الوراثة.
+    css_dir = _css_page_direction(doc)
+
+    def resolve_element(tag, declared, parent):
+        if tag in css_dir:
+            value, source = css_dir[tag]
+            if value != "inherit":
+                return value, source
+            return parent, source
+        if declared in ("rtl", "ltr"):
+            return declared, tag
+        if declared == "auto":
+            return (_first_strong_dir(
+                " ".join(t for t, isolated in doc.texts
+                         if not isolated)) or "ltr"), tag
+        return parent, None
+
+    html_effective, _html_src = resolve_element("html", html_dir, "ltr")
+    effective_dir, effective_source = resolve_element(
+        "body", body_dir, html_effective)
+    if effective_source is None:
+        effective_source = _html_src
     rtl_script_lang = lang.split("-")[0] in RTL_SCRIPT_LANGS
     target_page = arabic_dominant or lang.startswith("ar")
 
@@ -342,7 +548,12 @@ def audit(html_text, base_dir=None):
     # وdir على <body> يحكم المحتوى ولو خالف <html>)
     if arabic_dominant and effective_dir != "rtl":
         on_body = dir_source == "body"
-        if not direction:
+        css_ltr = bool(effective_source
+                       and effective_source.startswith("css:"))
+        if css_ltr:
+            title = (f"direction:ltr في CSS ({effective_source}) "
+                     "رغم غلبة العربية")
+        elif not direction:
             title = "لا dir=rtl رغم غلبة العربية"
         elif direction == "auto":
             title = "dir=\"auto\" لم يُحسم إلى RTL رغم غلبة العربية"
@@ -356,8 +567,12 @@ def audit(html_text, base_dir=None):
                " فإصلاح <html> وحده لا يكفي." if on_body else "")
             + (" أول حرف قوي الاتجاه في الصفحة غير عربي (أو لا حرف قوي"
                " أصلًا فيسود افتراضي LTR)، فلم يحسم المتصفح auto إلى RTL؛"
-               " dir=auto لا يكفي هنا." if direction == "auto" else ""),
-            ('غيّر dir على <body> إلى "rtl" (أو احذفه وأضف dir="rtl" إلى '
+               " dir=auto لا يكفي هنا." if direction == "auto" else "")
+            + (" direction في CSS تتقدم على dir في المتصفح، فإصلاح "
+               "dir وحده لا يكفي ما بقيت القاعدة." if css_ltr else ""),
+            ('غيّر قاعدة direction في CSS إلى rtl أو احذفها وأضف '
+             'dir="rtl" إلى <html>.' if css_ltr else
+             'غيّر dir على <body> إلى "rtl" (أو احذفه وأضف dir="rtl" إلى '
              '<html>)، وdir="ltr" للمقاطع الأجنبية وحدها.' if on_body else
              'أضف dir="rtl" إلى <html>، وdir="ltr" للمقاطع الأجنبية وحدها.')))
 
@@ -421,7 +636,7 @@ def audit(html_text, base_dir=None):
             continue
         for pat, logical in PHYSICAL_CSS:
             physical += [(origin, logical)] * len(re.findall(pat, low))
-    for css, origin in doc.css_chunks:  # style مضمّن بلا محددات
+    for css, origin, _uncond in doc.css_chunks:  # style مضمّن بلا محددات
         if origin.startswith("style على"):
             low = css.lower()
             logical_count += len(re.findall(
@@ -438,7 +653,7 @@ def audit(html_text, base_dir=None):
             "استبدل بالمنطقية: " + "، ".join(sugg[:6]) + "."))
 
     # R6 — خط عربي (font-family والاختصار font ومتغيرات CSS)
-    all_css = " ".join(c for c, _ in doc.css_chunks).lower()
+    all_css = " ".join(c for c, _o, _u in doc.css_chunks).lower()
     families = re.findall(r"font-family\s*:\s*([^;}]+)", all_css)
     families += re.findall(r"(?<![-\w])font\s*:\s*([^;}]+)", all_css)
     if arabic_dominant:
@@ -469,6 +684,7 @@ def audit(html_text, base_dir=None):
              "arabic_ratio": round(ar_ratio, 3), "lang": lang or None,
              "dir": direction or None, "dir_source": dir_source,
              "effective_dir": effective_dir,
+             "effective_dir_source": effective_source,
              "css_scanned": css_scanned, "css_unscanned": css_unscanned}
     return {"stats": stats, "findings": findings}
 
@@ -616,7 +832,7 @@ def _zoom_focus(doc):
             f"المحتوى: «{doc.viewport}» — ضعيف البصر لا يستطيع تكبير النص العربي "
             "فيترك الصفحة (WCAG 1.4.4).",
             'احذف user-scalable=no وmaximum-scale؛ يكفي width=device-width, initial-scale=1.'))
-    all_css = " ".join(c for c, _ in doc.css_chunks).lower()
+    all_css = " ".join(c for c, _o, _u in doc.css_chunks).lower()
     if re.search(r"outline\s*:\s*(?:none|0)\b", all_css):
         focus_alt = bool(re.search(
             r":focus[^{]*\{[^}]*(?:outline\s*:\s*(?!none|0)|box-shadow|border)",
@@ -653,7 +869,7 @@ def report_ar(name, result):
     for f in sorted(fs, key=lambda x: SEV_ORDER[x["severity"]]):
         lines += [f"## [{f['rule']}] {f['title']} — خطورة: {f['severity']}",
                   f["detail"], f"**الإصلاح المقترح:** {f['fix']}", ""]
-    lines.append("— فحص ثابت محلي: لا JavaScript ولا direction في CSS ولا تباين ألوان محسوب ولا قارئ شاشة فعلي؛ "
+    lines.append("— فحص ثابت محلي: لا JavaScript، وdirection في CSS بصورها غير الملتبسة على html/body فقط، ولا تباين ألوان محسوب ولا قارئ شاشة فعلي؛ "
                  "ابدأ بالحرج ثم المتوسط، وأعد الفحص بعد الإصلاح.")
     return "\n".join(lines)
 
